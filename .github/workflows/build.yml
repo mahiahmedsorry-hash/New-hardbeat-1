@@ -1,0 +1,28 @@
+name: Build GYRO HEART APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find and extract project ZIP
+        run: |
+          zip=$(find . -maxdepth 1 -iname '*.zip' | head -n 1)
+          if [ -n "$zip" ]; then unzip -oq "$zip" -d extracted; fi
+          settings=$(find . -name settings.gradle.kts | head -n 1)
+          test -n "$settings" || { echo "No Android project found"; exit 1; }
+          echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Build APK
+        run: gradle -p "$PROJECT" assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GYRO-HEART-APK
+          path: ${{ env.PROJECT }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Run tests
+        run: gradle -p "$PROJECT" testDebugUnitTest --no-daemon --stacktrace
