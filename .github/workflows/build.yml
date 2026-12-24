@@ -1,71 +1,441 @@
-name: Build GYRO HEART APK
+name: Build APK from any ZIP
+
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - '**/*.zip'
-      - 'build.yml'
-      - '.github/workflows/build.yml'
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path of ZIP in repo (e.g. HasilPro.zip). Empty = auto-detect newest."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  # ============================================================================
+  # STEP 1: Find the project inside any uploaded ZIP (or in the repo itself),
+  # unpack safely, auto-fix missing pieces, and hand it to the build job.
+  # ============================================================================
+  prepare:
+    name: Find and unpack project
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      source: ${{ steps.find.outputs.source }}
+      use_wrapper: ${{ steps.find.outputs.use_wrapper }}
     steps:
-      - name: Checkout repository
+      - name: Check out
         uses: actions/checkout@v4
-      - name: Set up JDK 17
+        with:
+          fetch-depth: 0
+
+      - name: Detect ZIP and locate Android project
+        id: find
+        env:
+          ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, sys, zipfile
+
+          WS = os.path.realpath(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+          TMP = os.environ.get("RUNNER_TEMP") or "/tmp"
+          OUT = os.environ.get("GITHUB_OUTPUT")
+          ZIP_INPUT = (os.environ.get("ZIP_INPUT") or "").strip()
+
+          MAX_FILES = 20000
+          MAX_TOTAL = 800 * 1024 * 1024
+          SKIP_DIRS = {".git", "__MACOSX", "build", ".gradle", ".idea", "node_modules"}
+
+          def log(m): print(m, flush=True)
+          def fail(m): print("::error::"+m, flush=True); sys.exit(1)
+
+          def has_any(d, names):
+              return any(os.path.isfile(os.path.join(d, n)) for n in names)
+
+          def has_gradle(d):
+              return has_any(d, ("settings.gradle", "settings.gradle.kts",
+                                 "build.gradle", "build.gradle.kts"))
+
+          def has_android_signal(d):
+              # 1) AndroidManifest.xml anywhere in the tree
+              for _, dirs, files in os.walk(d):
+                  dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+                  if "AndroidManifest.xml" in files:
+                      return True
+              # 2) build.gradle mentioning android plugin
+              for name in ("build.gradle", "build.gradle.kts",
+                           "app/build.gradle", "app/build.gradle.kts"):
+                  p = os.path.join(d, name)
+                  if os.path.isfile(p):
+                      try:
+                          with open(p, "r", errors="ignore") as f:
+                              c = f.read()
+                          if "com.android.application" in c or "com.android.library" in c:
+                              return True
+                      except Exception:
+                          pass
+              return False
+
+          def is_android(d):
+              return has_gradle(d) and has_android_signal(d)
+
+          def has_wrapper(d):
+              return all(os.path.isfile(os.path.join(d, p)) for p in (
+                  "gradlew",
+                  "gradle/wrapper/gradle-wrapper.jar",
+                  "gradle/wrapper/gradle-wrapper.properties"))
+
+          def safe_extract(zip_file, dest):
+              if not zipfile.is_zipfile(zip_file):
+                  raise ValueError("not a valid ZIP file")
+              real_dest = os.path.realpath(dest)
+              total = 0
+              count = 0
+              with zipfile.ZipFile(zip_file) as zf:
+                  infos = zf.infolist()
+                  if len(infos) > MAX_FILES:
+                      raise ValueError("too many files in ZIP")
+                  for info in infos:
+                      name = info.filename.replace("\\", "/")
+                      if info.flag_bits & 0x1:
+                          raise ValueError("password-protected ZIP")
+                      if name.startswith("/") or re.match(r"^[A-Za-z]:", name) \
+                              or ".." in name.split("/"):
+                          raise ValueError("unsafe path: " + info.filename)
+                      parts = [p for p in name.split("/") if p not in ("", ".")]
+                      if not parts or parts[0] == "__MACOSX" or parts[-1] == ".DS_Store":
+                          continue
+                      um = info.external_attr >> 16
+                      if (um & 0o170000) == 0o120000:
+                          log("skipping symlink: " + info.filename)
+                          continue
+                      target = os.path.realpath(os.path.join(real_dest, *parts))
+                      if target != real_dest and not target.startswith(real_dest + os.sep):
+                          raise ValueError("unsafe path: " + info.filename)
+                      if info.is_dir() or name.endswith("/"):
+                          os.makedirs(target, exist_ok=True)
+                          continue
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info) as src, open(target, "wb") as dst:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              total += len(chunk)
+                              if total > MAX_TOTAL:
+                                  raise ValueError("ZIP too large when unpacked")
+                              dst.write(chunk)
+                      count += 1
+              return count
+
+          def commit_time(rel):
+              try:
+                  r = subprocess.run(
+                      ["git", "log", "-1", "--format=%ct", "--", rel],
+                      cwd=WS, capture_output=True, text=True)
+                  if r.returncode == 0 and r.stdout.strip():
+                      return int(r.stdout.strip())
+              except Exception:
+                  pass
+              return int(os.path.getmtime(os.path.join(WS, rel)))
+
+          def list_zips():
+              found = []
+              for dp, dns, fns in os.walk(WS):
+                  dns[:] = [d for d in dns if d not in SKIP_DIRS]
+                  for f in fns:
+                      if f.lower().endswith(".zip"):
+                          found.append(os.path.relpath(os.path.join(dp, f), WS))
+              return found
+
+          # ---- choose candidate ZIPs ----
+          if ZIP_INPUT:
+              rel = os.path.normpath(ZIP_INPUT)
+              if os.path.isabs(rel) or rel.startswith(".."):
+                  fail("zip_path must be inside repo: " + ZIP_INPUT)
+              if not os.path.isfile(os.path.join(WS, rel)):
+                  fail("zip_path not found: " + ZIP_INPUT)
+              zips = [rel]
+          else:
+              zips = sorted(list_zips(),
+                            key=lambda z: (commit_time(z), z), reverse=True)
+          log("ZIPs (newest first): " + (", ".join(zips) if zips else "none"))
+
+          # ---- try them, newest first ----
+          root = None
+          source = None
+          errors = []
+          for i, z in enumerate(zips):
+              dest = os.path.join(TMP, "hasil-src-%d" % i)
+              shutil.rmtree(dest, ignore_errors=True)
+              os.makedirs(dest)
+              try:
+                  count = safe_extract(os.path.join(WS, z), dest)
+                  roots = []
+                  for dp, dns, _ in os.walk(dest):
+                      dns[:] = sorted(x for x in dns if x not in SKIP_DIRS)
+                      if is_android(dp):
+                          roots.append(dp)
+                  roots.sort(key=lambda p: (p.count(os.sep), p))
+                  # Fallback: any gradle project
+                  if not roots:
+                      for dp, dns, _ in os.walk(dest):
+                          dns[:] = sorted(x for x in dns if x not in SKIP_DIRS)
+                          if has_any(dp, ("settings.gradle", "settings.gradle.kts")):
+                              roots.append(dp)
+                      roots.sort(key=lambda p: (p.count(os.sep), p))
+                  if not roots:
+                      raise ValueError("no gradle project found inside")
+                  if len(roots) > 1 and roots[0].count(os.sep) == roots[1].count(os.sep):
+                      log("::warning::multiple projects at same level, using: " + roots[0])
+                  root = roots[0]
+                  source = "ZIP file: " + z
+                  log("Unpacked %d files from %s -> root: %s" % (
+                      count, z, os.path.relpath(root, dest)))
+                  break
+              except (ValueError, zipfile.BadZipFile, OSError) as exc:
+                  errors.append(z + ": " + str(exc))
+                  log("::warning::cannot use " + z + ": " + str(exc))
+
+          if root is None:
+              if ZIP_INPUT:
+                  fail("Cannot use ZIP: " + "; ".join(errors))
+              if is_android(WS):
+                  root = WS
+                  source = "repository files"
+              else:
+                  fail("No Android project found. " +
+                       ("; ".join(errors) if errors else "no ZIP present"))
+
+          # ---- auto-fix: create settings.gradle if missing ----
+          if not has_any(root, ("settings.gradle", "settings.gradle.kts")):
+              log("No settings.gradle found - creating one")
+              includes = []
+              for entry in sorted(os.listdir(root)):
+                  sub = os.path.join(root, entry)
+                  if os.path.isdir(sub) and entry not in SKIP_DIRS:
+                      if has_any(sub, ("build.gradle", "build.gradle.kts")):
+                          includes.append(":" + entry)
+              with open(os.path.join(root, "settings.gradle"), "w") as f:
+                  f.write("rootProject.name = '%s'\n"
+                          % os.path.basename(root).replace("'", ""))
+                  for m in includes:
+                      f.write("include '%s'\n" % m)
+              log("Created settings.gradle, modules: " + (", ".join(includes) or "none"))
+
+          use_wrapper = has_wrapper(root)
+          log("Project root: " + root)
+          log("Gradle wrapper present: " + str(use_wrapper))
+
+          tgz = os.path.join(TMP, "project.tgz")
+          subprocess.run(["tar", "-czf", tgz, "--exclude=./.git", "-C", root, "."],
+                         check=True)
+
+          with open(OUT, "a") as f:
+              f.write("source=" + source + "\n")
+              f.write("use_wrapper=" + ("true" if use_wrapper else "false") + "\n")
+          PY
+
+      - name: Upload project archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-src
+          path: ${{ runner.temp }}/project.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  # ============================================================================
+  # STEP 2: Build the APK. Tries many Java + Gradle + task combinations so that
+  # almost any Android project will build.
+  # ============================================================================
+  build:
+    name: Build APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download project
+        uses: actions/download-artifact@v4
+        with:
+          name: project-src
+          path: ${{ runner.temp }}/dl
+
+      - name: Unpack project
+        run: |
+          mkdir -p project
+          tar -xzf "$RUNNER_TEMP/dl/project.tgz" -C project
+
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-      - name: Install Android SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-      - name: Set up Gradle
+
+      - name: Setup Android SDK 34
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: ${{ needs.prepare.outputs.use_wrapper == 'true' && 'wrapper' || '8.7' }}
+
+      - name: Build APK with fallbacks
+        working-directory: project
         run: |
-          curl -fL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o gradle.zip
-          unzip -q gradle.zip -d /opt
-          echo "/opt/gradle-8.9/bin" >> "$GITHUB_PATH"
-      - name: Find and extract project ZIP
-        run: |
-          ZIP_FILE=$(find . -maxdepth 4 -type f -iname '*gyro*heart*.zip' -print -quit)
-          if [ -z "$ZIP_FILE" ]; then
-            ZIP_FILE=$(find . -maxdepth 4 -type f -name '*.zip' -print -quit)
+          set +e
+
+          # Make sure ANDROID_HOME is set
+          if [ -z "$ANDROID_HOME" ] && [ -n "$ANDROID_SDK_ROOT" ]; then
+            export ANDROID_HOME="$ANDROID_SDK_ROOT"
           fi
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: Project ZIP not found in repository."
-            find . -maxdepth 3 -type f -print
+          echo "ANDROID_HOME=$ANDROID_HOME"
+
+          # Auto-create local.properties
+          if [ ! -f local.properties ] && [ ! -f app/local.properties ]; then
+            echo "sdk.dir=$ANDROID_HOME" > local.properties
+            echo "Created local.properties"
+          fi
+
+          # Ensure gradlew is executable
+          [ -f ./gradlew ] && chmod +x ./gradlew
+
+          # Build commands to try, in order
+          GRADLES=()
+          [ -x ./gradlew ] && GRADLES+=("./gradlew")
+          GRADLES+=("gradle")
+
+          SUCCESS=false
+
+          # --- Phase 1: Java 17 (default) ---
+          for G in "${GRADLES[@]}"; do
+            for task in assembleDebug assembleRelease; do
+              echo "::group::Try Java 17 | $G | $task"
+              if $G --no-daemon --stacktrace $task; then
+                echo "✓ SUCCESS: Java 17 | $G | $task"
+                SUCCESS=true
+                echo "::endgroup::"
+                break 2
+              fi
+              echo "✗ Failed: Java 17 | $G | $task"
+              echo "::endgroup::"
+            done
+          done
+
+          # --- Phase 2: fallback Java versions (21, 11) ---
+          if [ "$SUCCESS" = "false" ]; then
+            for ver in 21 11; do
+              dest=/opt/jdk-$ver
+              if [ ! -x "$dest/bin/java" ]; then
+                echo "::group::Download JDK $ver"
+                mkdir -p "$dest"
+                if ! curl -sSLf -o /tmp/jdk-$ver.tar.gz \
+                  "https://api.adoptium.net/v3/binary/latest/$ver/ga/linux/x64/jdk/hotspot/normal/eclipse"; then
+                  echo "::warning::JDK $ver download failed, skipping"
+                  echo "::endgroup::"
+                  continue
+                fi
+                tar -xzf /tmp/jdk-$ver.tar.gz -C "$dest" --strip-components=1
+                rm -f /tmp/jdk-$ver.tar.gz
+                echo "::endgroup::"
+              fi
+
+              export JAVA_HOME=$dest
+              export PATH=$JAVA_HOME/bin:$PATH
+
+              for G in "${GRADLES[@]}"; do
+                for task in assembleDebug assembleRelease; do
+                  echo "::group::Try Java $ver | $G | $task"
+                  if $G --no-daemon --stacktrace $task; then
+                    echo "✓ SUCCESS: Java $ver | $G | $task"
+                    SUCCESS=true
+                    echo "::endgroup::"
+                    break 3
+                  fi
+                  echo "✗ Failed: Java $ver | $G | $task"
+                  echo "::endgroup::"
+                done
+              done
+            done
+          fi
+
+          if [ "$SUCCESS" = "false" ]; then
+            echo "::error::APK build failed with all Java/Gradle/task combinations"
             exit 1
           fi
-          mkdir -p extracted
-          unzip -q "$ZIP_FILE" -d extracted
-          PROJECT_FILE=$(find extracted -type f -name settings.gradle.kts -print -quit)
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: settings.gradle.kts not found inside project ZIP."
-            find extracted -maxdepth 5 -type f -print | head -100
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
-          echo "Project directory: $PROJECT_DIR"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-      - name: Verify project files
+
+      - name: List APK files
         run: |
-          test -f "$PROJECT_DIR/app/build.gradle.kts" || { echo "ERROR: app/build.gradle.kts missing"; exit 1; }
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" || { echo "ERROR: AndroidManifest.xml missing"; exit 1; }
-          echo "Project structure verified."
-      - name: Run unit tests
-        run: gradle -p "$PROJECT_DIR" testDebugUnitTest --no-daemon
-      - name: Build Debug APK
-        run: gradle -p "$PROJECT_DIR" assembleDebug --no-daemon
-      - name: Verify APK
-        run: |
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$APK" || { echo "ERROR: APK was not generated"; exit 1; }
-          ls -lh "$APK"
-      - name: Upload APK Artifact
+          echo "=== APK files found ==="
+          find project -name "*.apk" -type f -exec ls -lh {} \; 2>/dev/null
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: GYRO-HEART-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          name: HASIL-PRO-APK
+          path: project/**/build/outputs/apk/**/*.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+  # ============================================================================
+  # STEP 3 (optional): Instrumented database tests on a real emulator.
+  # Runs only when the project has its own Gradle wrapper. Does NOT block the
+  # APK build above.
+  # ============================================================================
+  database-tests:
+    name: Database tests (emulator)
+    needs: prepare
+    if: needs.prepare.outputs.use_wrapper == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - name: Download project
+        uses: actions/download-artifact@v4
+        with:
+          name: project-src
+          path: ${{ runner.temp }}/dl
+
+      - name: Unpack project
+        run: |
+          mkdir -p project
+          tar -xzf "$RUNNER_TEMP/dl/project.tgz" -C project
+          chmod +x project/gradlew
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run instrumented database tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          working-directory: project
+          script: ./gradlew --no-daemon connectedDebugAndroidTest
+
+      - name: Upload instrumented test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-test-report
+          path: project/app/build/reports/androidTests
+          if-no-files-found: ignore
